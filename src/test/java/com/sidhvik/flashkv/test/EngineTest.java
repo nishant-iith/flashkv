@@ -5,23 +5,34 @@ import com.sidhvik.flashkv.engine.LSMEngine;
 import com.sidhvik.flashkv.sstable.SSTableWriter;
 
 import java.io.IOException;
+import java.io.UncheckedIOException;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.Comparator;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Locale;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.stream.Stream;
 
 import static com.sidhvik.flashkv.test.Asserts.*;
 
 public final class EngineTest {
 
-    public static void run() throws IOException {
+    public static void run() throws Exception {
         basicPutGetDelete();
+        updateCountsFromSeveralThreads();
+        putFromAnotherThreadWaitsForUpdate();
+        updateGetsNullForAMissingKey();
+        updateReturningNullDeletesTheKey();
+        updateThatThrowsLeavesTheValueAsItWas();
+        updateRejectsNullArguments();
         callerMutatingPutValueDoesNotChangeStore();
         callerMutatingGetValueDoesNotChangeStore();
         callerMutatingScanValueDoesNotChangeStore();
@@ -141,6 +152,159 @@ public final class EngineTest {
             engine.delete(key(6));
             assertNull(engine.get(key(6)), "deleted key gone");
             assertNull(engine.get("never-written"), "absent key null");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void updateCountsFromSeveralThreads() throws Exception {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("home", "0".getBytes(StandardCharsets.UTF_8));
+
+            int threads = 4;
+            int viewsPerThread = 2_000;
+            CountDownLatch start = new CountDownLatch(1);
+            List<Throwable> failures = Collections.synchronizedList(new ArrayList<>());
+            List<Thread> workers = new ArrayList<>();
+
+            for (int t = 0; t < threads; t++) {
+                Thread worker = new Thread(() -> {
+                    try {
+                        start.await();
+                        for (int i = 0; i < viewsPerThread; i++) {
+                            engine.update("home", old -> {
+                                long views = old == null ? 0 : Long.parseLong(new String(old, StandardCharsets.UTF_8));
+                                return Long.toString(views + 1).getBytes(StandardCharsets.UTF_8);
+                            });
+                        }
+                    } catch (Throwable e) {
+                        failures.add(e);
+                    }
+                });
+                workers.add(worker);
+                worker.start();
+            }
+
+            start.countDown();
+            for (Thread worker : workers) {
+                worker.join(60_000);
+                assertTrue(!worker.isAlive(), "every counting thread finished");
+            }
+            assertTrue(failures.isEmpty(), "no counting thread failed: " + failures);
+
+            long total = Long.parseLong(new String(engine.get("home"), StandardCharsets.UTF_8));
+            assertEquals((long) threads * viewsPerThread, total, "every view counted exactly once");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void putFromAnotherThreadWaitsForUpdate() throws Exception {
+        Path dir = tempDir();
+        byte[] one = "1".getBytes(StandardCharsets.UTF_8);
+        byte[] two = "2".getBytes(StandardCharsets.UTF_8);
+        byte[] three = "3".getBytes(StandardCharsets.UTF_8);
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("counter", one);
+
+            CountDownLatch putStarted = new CountDownLatch(1);
+            AtomicReference<String> seenByTheFunction = new AtomicReference<>();
+            Thread other = new Thread(() -> {
+                try {
+                    putStarted.await();
+                    engine.put("counter", two);
+                } catch (Exception e) {
+                    throw new RuntimeException(e);
+                }
+            });
+            other.start();
+
+            byte[] returned = engine.update("counter", old -> {
+                putStarted.countDown();
+                try {
+                    // Give the other thread every chance to write between the read and the write.
+                    Thread.sleep(200);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+                try {
+                    seenByTheFunction.set(new String(engine.get("counter"), StandardCharsets.UTF_8));
+                } catch (IOException e) {
+                    throw new UncheckedIOException(e);
+                }
+                return three;
+            });
+
+            other.join(10_000);
+            assertTrue(!other.isAlive(), "the put from the other thread finished");
+            assertEquals("1", seenByTheFunction.get(), "the put from the other thread waited for update");
+            assertArrayEquals(three, returned, "update returns what it stored");
+            assertArrayEquals(two, engine.get("counter"), "the put from the other thread is not lost");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void updateGetsNullForAMissingKey() throws IOException {
+        Path dir = tempDir();
+        byte[] created = "created".getBytes(StandardCharsets.UTF_8);
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            byte[] returned = engine.update("absent", old -> {
+                assertNull(old, "the function gets null for a missing key");
+                return created;
+            });
+
+            assertArrayEquals(created, returned, "update returns the value it stored");
+            assertArrayEquals(created, engine.get("absent"), "the key now holds what the function returned");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void updateReturningNullDeletesTheKey() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+
+            byte[] returned = engine.update("k", old -> null);
+
+            assertNull(returned, "update returns null when the function deletes the key");
+            assertNull(engine.get("k"), "the key is gone");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void updateThatThrowsLeavesTheValueAsItWas() throws IOException {
+        Path dir = tempDir();
+        byte[] original = "original".getBytes(StandardCharsets.UTF_8);
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("k", original);
+
+            try {
+                engine.update("k", old -> {
+                    Arrays.fill(old, (byte) 'x');
+                    throw new IllegalStateException("the change failed");
+                });
+                assertTrue(false, "the failure of the function reaches the caller");
+            } catch (IllegalStateException expected) {
+                // The function's own failure, unchanged.
+            }
+
+            assertArrayEquals(original, engine.get("k"), "a failed change leaves the stored value alone");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void updateRejectsNullArguments() throws IOException {
+        Path dir = tempDir();
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("k", "v".getBytes(StandardCharsets.UTF_8));
+
+            assertRejectsIllegalArg(() -> engine.update(null, old -> old), "key", "update(null, change)");
+            assertRejectsIllegalArg(() -> engine.update("k", null), "change", "update(key, null)");
         } finally {
             deleteRecursively(dir);
         }
