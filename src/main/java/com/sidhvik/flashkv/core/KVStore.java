@@ -3,6 +3,7 @@ package com.sidhvik.flashkv.core;
 import java.io.Closeable;
 import java.io.IOException;
 import java.util.List;
+import java.util.function.UnaryOperator;
 
 /**
  * Public API of the storage engine.
@@ -28,6 +29,22 @@ public interface KVStore extends Closeable {
      *                                  or contains an unpaired surrogate
      */
     byte[] get(String key) throws IOException;
+
+    /**
+     * Change a key in one step: read its value, pass it to {@code change},
+     * store what comes back and return it, with no other write to the store
+     * in between.
+     *
+     * <p>{@code change} gets null when the key is absent, and the key is
+     * deleted when {@code change} returns null. When {@code change} throws,
+     * the stored value stays as it was, even if the array it was given had
+     * been changed by then.
+     *
+     * @return the value that is now stored, or null when the key was deleted
+     * @throws IllegalArgumentException if {@code key} or {@code change} is null,
+     *                                  or if {@code key} contains an unpaired surrogate
+     */
+    byte[] update(String key, UnaryOperator<byte[]> change) throws IOException;
 
     /**
      * Delete a key (writes a tombstone).
