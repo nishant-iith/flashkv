@@ -33,6 +33,7 @@ public final class EngineTest {
         updateReturningNullDeletesTheKey();
         updateThatThrowsLeavesTheValueAsItWas();
         updateRejectsNullArguments();
+        callerMutatingTheValueUpdateReturnsDoesNotChangeStore();
         callerMutatingPutValueDoesNotChangeStore();
         callerMutatingGetValueDoesNotChangeStore();
         callerMutatingScanValueDoesNotChangeStore();
@@ -305,6 +306,22 @@ public final class EngineTest {
 
             assertRejectsIllegalArg(() -> engine.update(null, old -> old), "key", "update(null, change)");
             assertRejectsIllegalArg(() -> engine.update("k", null), "change", "update(key, null)");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void callerMutatingTheValueUpdateReturnsDoesNotChangeStore() throws IOException {
+        Path dir = tempDir();
+        byte[] stored = "stored".getBytes(StandardCharsets.UTF_8);
+        try (LSMEngine engine = LSMEngine.open(dir)) {
+            engine.put("k", stored);
+
+            byte[] returned = engine.update("k", old -> "changed".getBytes(StandardCharsets.UTF_8));
+            returned[0] = (byte) 'X';
+
+            assertArrayEquals("changed".getBytes(StandardCharsets.UTF_8), engine.get("k"),
+                    "changing the array update returned does not change the store");
         } finally {
             deleteRecursively(dir);
         }
