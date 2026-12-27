@@ -40,6 +40,10 @@ public interface KVStore extends Closeable {
      * the stored value stays as it was, even if the array it was given had
      * been changed by then.
      *
+     * <p>The store is locked while {@code change} runs, so every call from another
+     * thread waits. Keep it short, never wait in it for a thread that uses the
+     * store, and do not write to the store from inside it.
+     *
      * @return the value that is now stored, or null when the key was deleted
      * @throws IllegalArgumentException if {@code key} or {@code change} is null,
      *                                  or if {@code key} contains an unpaired surrogate
