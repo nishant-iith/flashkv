@@ -21,6 +21,7 @@ import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import java.util.function.UnaryOperator;
 
 /**
  * The LSM-tree storage engine that wires every layer together.
@@ -179,6 +180,22 @@ public final class LSMEngine implements KVStore {
             }
         }
         return null;
+    }
+
+    @Override
+    public synchronized byte[] update(String key, UnaryOperator<byte[]> change) throws IOException {
+        requireOpen();
+        requireValidKey(key, "key");
+        if (change == null) {
+            throw new IllegalArgumentException("change must be non-null");
+        }
+        byte[] updated = change.apply(get(key));
+        if (updated == null) {
+            delete(key);
+            return null;
+        }
+        put(key, updated);
+        return copyValue(updated);
     }
 
     @Override
